@@ -71,12 +71,10 @@ namespace Proto.Utilities.Benchmark
 
         private readonly Thread[] threads;
         private List<Exception> exceptions;
-        volatile private Action<object> continuation = noopContinuation;
-        private object continuationState;
-        private readonly ManualResetEventSlim completionEvent = new(false);
-
-        private static readonly Action<object> blockingContinuation = obj => Unsafe.As<ManualResetEventSlim>(obj).Set();
-        private static readonly Action<object> noopContinuation = _ => { };
+        // RunContinuationsAsynchronously so the awaiter's continuation never runs inline on one of our threads.
+        // If it did and it called ExecuteAndWaitAsync again, that thread would block at the barrier as the caller
+        // while also being a runner the barrier is waiting for, so it would deadlock.
+        private ManualResetValueTaskSourceCore<bool> source = new() { RunContinuationsAsynchronously = true };
 
         /// <summary>
         /// Create a new <see cref="AsyncBenchmarkThreadHelper"/> instance with an optional <paramref name="maxConcurrency"/>.
@@ -127,7 +125,6 @@ namespace Proto.Utilities.Benchmark
 
             GC.SuppressFinalize(this);
             DisposeCore();
-            completionEvent.Dispose();
         }
 
         private void DisposeCore()
@@ -243,8 +240,7 @@ namespace Proto.Utilities.Benchmark
 
             InvokeThenNotifyComplete(node, action);
 
-            // We ignore the token for efficiency.
-            return new ValueTask(this, 0);
+            return new ValueTask(this, source.Version);
         }
 
         private void OnThreadComplete()
@@ -253,14 +249,22 @@ namespace Proto.Utilities.Benchmark
             {
                 return;
             }
-            Interlocked.Exchange(ref continuation, null).Invoke(continuationState);
+            var exs = exceptions;
+            if (exs != null)
+            {
+                source.SetException(new AggregateException(exs));
+            }
+            else
+            {
+                source.SetResult(true);
+            }
         }
 
         private void RecordException(Exception e)
         {
             lock (barrier)
             {
-                exceptions ??= new List<Exception>();
+                exceptions ??= [];
                 exceptions.Add(e);
             }
         }
@@ -312,63 +316,21 @@ namespace Proto.Utilities.Benchmark
             InvokeThenNotifyComplete(node, action);
         }
 
-        // Currently BenchmarkDotNet will never call GetStatus or OnCompleted, it only calls GetResult. But we set them up here for proper await usage regardless.
-        // We don't validate the token since we want to be as efficient as possible.
         ValueTaskSourceStatus IValueTaskSource.GetStatus(short token)
-        {
-            // Canceled state not supported. A canceled action will result in this being faulted.
-            return continuation == noopContinuation ? ValueTaskSourceStatus.Pending
-                : exceptions != null ? ValueTaskSourceStatus.Faulted
-                : ValueTaskSourceStatus.Succeeded;
-        }
+            => source.GetStatus(token);
 
         void IValueTaskSource.OnCompleted(Action<object> continuation, object state, short token, ValueTaskSourceOnCompletedFlags flags)
-        {
-            // We ignore the flags.
-            continuationState = state;
-            // We must write the state before we write the delegate.
-            if (Interlocked.CompareExchange(ref this.continuation, continuation, noopContinuation) != noopContinuation)
-            {
-                // Already complete.
-                continuation(state);
-            }
-        }
+            => source.OnCompleted(continuation, state, token, flags);
 
         void IValueTaskSource.GetResult(short token)
         {
-            // BenchmarkDotNet illegally waits on ValueTasks by calling `ValueTask.GetAwaiter().GetResult()`. See https://github.com/dotnet/BenchmarkDotNet/issues/1595
-            // We have to support that usage here to block the calling thread until this is complete.
-            // NOTE: This was fixed in BenchmarkDotNet v0.14.0. If you are using 0.14.0 or newer, this check and WaitForComplete() can be removed.
-            if (continuation == noopContinuation)
+            try
             {
-                WaitForComplete();
+                source.GetResult(token);
             }
-
-            var exs = exceptions;
-            Reset();
-            if (exs != null)
+            finally
             {
-                throw new AggregateException(exs);
-            }
-
-            void WaitForComplete()
-            {
-                var spinner = new SpinWait();
-                do
-                {
-                    if (spinner.NextSpinWillYield)
-                    {
-                        // CompareExchange to make sure it wasn't invoked before we block.
-                        continuationState = completionEvent;
-                        // We must write the state before we write the delegate.
-                        if (Interlocked.CompareExchange(ref continuation, blockingContinuation, noopContinuation) == noopContinuation)
-                        {
-                           completionEvent.Wait();
-                        }
-                        return;
-                    }
-                    spinner.SpinOnce();
-                } while (continuation == noopContinuation);
+                Reset();
             }
         }
 
@@ -376,11 +338,9 @@ namespace Proto.Utilities.Benchmark
         {
             headSentinel.next = oldSentinelNext;
             exceptions = null;
-            continuation = noopContinuation;
-            continuationState = null;
             callerNode = initialCallerNode;
             isExecuting = false;
-            completionEvent.Reset();
+            source.Reset();
         }
 
         IEnumerator IEnumerable.GetEnumerator()
