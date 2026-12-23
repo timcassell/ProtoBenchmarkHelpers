@@ -292,6 +292,7 @@ namespace Proto.Utilities.Benchmark
                         node.AwaitCompletion(awaiter);
                         return; // We break the loop and skip the thread complete notification, because the Node's continuation will handle it.
                     }
+                    awaiter.GetResult();
                 }
                 catch (Exception e)
                 {
