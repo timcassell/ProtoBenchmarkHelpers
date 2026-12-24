@@ -11,29 +11,66 @@ namespace Proto.Utilities.Benchmark
     /// <summary>
     /// A helper class used to efficiently benchmark async actions started on multiple threads concurrently.
     /// </summary>
+    /// <remarks>
+    /// The first actions added each get their own thread, up to the maximum thread count. Any further actions are queued.
+    /// A thread starts the next queued action as soon as its current action completes or yields asynchronously,
+    /// as long as fewer than the maximum number of actions are in flight.
+    /// </remarks>
     public class AsyncBenchmarkThreadHelper : IValueTaskSource, IDisposable, IEnumerable // IEnumerable only included because the C# compiler requires it to use collection initializer.
     {
         private static readonly int ProcessorCount = Environment.ProcessorCount;
 
-        private class Node
+        private abstract class Node
         {
             internal Node next;
-            internal Func<ValueTask> action;
-
             internal readonly AsyncBenchmarkThreadHelper owner;
+
+            protected Node(AsyncBenchmarkThreadHelper owner)
+            {
+                this.owner = owner;
+            }
+
+            // Invokes the action. Returns true if it completed synchronously and its result was consumed.
+            // Otherwise the execution stays pending until the action completes, and its continuation finishes it.
+            // Exceptions thrown synchronously propagate to the caller.
+            internal abstract bool Start();
+
+            protected void OnAsyncStart()
+                => Interlocked.Increment(ref owner.pendingCount);
+        }
+
+        // headSentinel's node, it will never be invoked.
+        private sealed class SentinelNode(AsyncBenchmarkThreadHelper owner) : Node(owner)
+        {
+            internal override bool Start() => throw new InvalidOperationException();
+        }
+
+        private sealed class ActionNode : Node
+        {
+            private readonly Func<ValueTask> action;
             private readonly Action continuation;
             private ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter awaiter;
 
-            internal Node(AsyncBenchmarkThreadHelper owner)
+            internal ActionNode(AsyncBenchmarkThreadHelper owner, Func<ValueTask> action) : base(owner)
             {
-                this.owner = owner;
+                this.action = action;
                 continuation = Continuation;
             }
 
-            internal void AwaitCompletion(ConfiguredValueTaskAwaitable.ConfiguredValueTaskAwaiter awaiter)
+            internal override bool Start()
             {
+#pragma warning disable CA2012 // Use ValueTasks correctly
+                var awaiter = action().ConfigureAwait(false).GetAwaiter();
+#pragma warning restore CA2012 // Use ValueTasks correctly
+                if (awaiter.IsCompleted)
+                {
+                    awaiter.GetResult();
+                    return true;
+                }
                 this.awaiter = awaiter;
+                OnAsyncStart();
                 awaiter.UnsafeOnCompleted(continuation);
+                return false;
             }
 
             private void Continuation()
@@ -47,15 +84,64 @@ namespace Proto.Utilities.Benchmark
                     owner.RecordException(e);
                 }
                 awaiter = default;
-                owner.InvokeNextFromAwaiter();
+                owner.OnAsyncActionComplete();
+            }
+        }
+
+        private sealed class ActionNode<TResult> : Node
+        {
+            private readonly Func<ValueTask<TResult>> action;
+            private readonly Action continuation;
+            private ConfiguredValueTaskAwaitable<TResult>.ConfiguredValueTaskAwaiter awaiter;
+
+            internal ActionNode(AsyncBenchmarkThreadHelper owner, Func<ValueTask<TResult>> action) : base(owner)
+            {
+                this.action = action;
+                continuation = Continuation;
+            }
+
+            internal override bool Start()
+            {
+#pragma warning disable CA2012 // Use ValueTasks correctly
+                var awaiter = action().ConfigureAwait(false).GetAwaiter();
+#pragma warning restore CA2012 // Use ValueTasks correctly
+                if (awaiter.IsCompleted)
+                {
+                    awaiter.GetResult();
+                    return true;
+                }
+                this.awaiter = awaiter;
+                OnAsyncStart();
+                awaiter.UnsafeOnCompleted(continuation);
+                return false;
+            }
+
+            private void Continuation()
+            {
+                try
+                {
+                    awaiter.GetResult();
+                }
+                catch (Exception e)
+                {
+                    owner.RecordException(e);
+                }
+                awaiter = default;
+                owner.OnAsyncActionComplete();
             }
         }
 
         private readonly Barrier barrier = new(1);
-        private readonly int maxConcurrency;
+        private readonly int maxThreads;
+        private readonly int maxAsyncConcurrency;
+        private readonly bool isAsyncConcurrencyLimited;
 
         private int runningThreadCount = 0;
-        volatile private int pendingThreadCount;
+        // Each thread's run counts as pending until it stops taking queued actions,
+        // and each action counts as pending while it is awaiting asynchronously.
+        volatile private int pendingCount;
+        // Actions in flight, only tracked when the async concurrency is limited.
+        private int inFlightCount;
         volatile private bool isDisposed;
         volatile private bool isExecuting;
 
@@ -77,27 +163,54 @@ namespace Proto.Utilities.Benchmark
         private ManualResetValueTaskSourceCore<bool> source = new() { RunContinuationsAsynchronously = true };
 
         /// <summary>
-        /// Create a new <see cref="AsyncBenchmarkThreadHelper"/> instance with an optional <paramref name="maxConcurrency"/>.
+        /// Create a new <see cref="AsyncBenchmarkThreadHelper"/> instance with an optional <paramref name="maxThreads"/>.
+        /// At most <paramref name="maxThreads"/> actions are in flight at once, including actions that are awaiting asynchronously.
         /// </summary>
-        /// <param name="maxConcurrency">Sets the maximum number of threads that can run actions in parallel. The default of -1 will use <see cref="Environment.ProcessorCount"/>.</param>
-        public AsyncBenchmarkThreadHelper(int maxConcurrency = -1)
+        /// <param name="maxThreads">Sets the maximum number of threads that can run actions in parallel. The default of -1 will use <see cref="Environment.ProcessorCount"/>.</param>
+        public AsyncBenchmarkThreadHelper(int maxThreads = -1)
+            : this(maxThreads, ResolveMaxConcurrency(maxThreads))
         {
-            if (maxConcurrency == -1)
+        }
+
+        /// <summary>
+        /// Create a new <see cref="AsyncBenchmarkThreadHelper"/> instance with separate limits for threads and for actions in flight.
+        /// </summary>
+        /// <param name="maxThreads">Sets the maximum number of threads that can run actions in parallel. -1 will use <see cref="Environment.ProcessorCount"/>.</param>
+        /// <param name="maxAsyncConcurrency">
+        /// Sets the maximum number of actions that can be in flight at once, including actions that are awaiting asynchronously.
+        /// -1 means no limit, so a thread starts the next queued action as soon as its current action yields.
+        /// Otherwise it must be at least the number of threads.
+        /// </param>
+        public AsyncBenchmarkThreadHelper(int maxThreads, int maxAsyncConcurrency)
+        {
+            maxThreads = ResolveMaxConcurrency(maxThreads);
+            if (maxAsyncConcurrency != -1 && maxAsyncConcurrency < maxThreads)
             {
-                maxConcurrency = ProcessorCount;
+                throw new ArgumentOutOfRangeException(nameof(maxAsyncConcurrency),
+                    "maxAsyncConcurrency must be -1 or at least maxConcurrency (" + maxThreads + "). Value: " + maxAsyncConcurrency);
             }
-            else if (maxConcurrency == 0 || maxConcurrency < -1)
-            {
-                throw new ArgumentOutOfRangeException(nameof(maxConcurrency), "maxConcurrency must be positive or -1. Value: " + maxConcurrency);
-            }
-            this.maxConcurrency = maxConcurrency;
-            threads = new Thread[this.maxConcurrency];
-            // headSentinel's action is null, it will never be invoked.
+            this.maxThreads = maxThreads;
+            this.maxAsyncConcurrency = maxAsyncConcurrency;
+            isAsyncConcurrencyLimited = maxAsyncConcurrency != -1;
+            threads = new Thread[this.maxThreads];
             // We use headSentinel to produce a circular linked-list so we never need to check for null.
-            headSentinel = new Node(this);
+            headSentinel = new SentinelNode(this);
             headSentinel.next = headSentinel;
             tail = headSentinel;
             next = headSentinel;
+        }
+
+        private static int ResolveMaxConcurrency(int maxConcurrency)
+        {
+            if (maxConcurrency == -1)
+            {
+                return ProcessorCount;
+            }
+            if (maxConcurrency <= 0)
+            {
+                throw new ArgumentOutOfRangeException(nameof(maxConcurrency), "maxConcurrency must be positive or -1. Value: " + maxConcurrency);
+            }
+            return maxConcurrency;
         }
 
         /// <summary>
@@ -132,11 +245,7 @@ namespace Proto.Utilities.Benchmark
             isDisposed = true;
             // Remove the caller node so it will throw if the user attempts to invoke again.
             callerNode = null;
-            // Overwrite the action on every node to do nothing, then signal the other threads to continue and exit gracefully.
-            for (var node = headSentinel.next; node != headSentinel; node = node.next)
-            {
-                node.action = () => new ValueTask();
-            }
+            // Signal the other threads to continue. They see isDisposed in TryInvoke, so they exit gracefully without invoking their actions.
             barrier.SignalAndWait();
             // Join the threads to make sure they are completely cleaned up before this method returns to prevent background noise in benchmarks.
             for (int i = 0; i < runningThreadCount; ++i)
@@ -148,8 +257,32 @@ namespace Proto.Utilities.Benchmark
         /// <summary>
         /// Add an async action to be ran in parallel. This method is not thread-safe.
         /// </summary>
+        /// <remarks>
+        /// The first actions each get their own thread, up to the maximum thread count. Later actions are queued, and are started by
+        /// whichever thread is free first, as long as the maximum number of actions in flight has not been reached.
+        /// </remarks>
         /// <param name="action">The async action to be ran in parallel.</param>
         public void Add(Func<ValueTask> action)
+        {
+            ThrowIfCannotAdd(action);
+            AddNode(new ActionNode(this, action));
+        }
+
+        /// <summary>
+        /// Add an async action to be ran in parallel. Its result is discarded. This method is not thread-safe.
+        /// </summary>
+        /// <remarks>
+        /// The first actions each get their own thread, up to the maximum thread count. Later actions are queued, and are started by
+        /// whichever thread is free first, as long as the maximum number of actions in flight has not been reached.
+        /// </remarks>
+        /// <param name="action">The async action to be ran in parallel.</param>
+        public void Add<TResult>(Func<ValueTask<TResult>> action)
+        {
+            ThrowIfCannotAdd(action);
+            AddNode(new ActionNode<TResult>(this, action));
+        }
+
+        private void ThrowIfCannotAdd(object action)
         {
             if (isDisposed | isExecuting)
             {
@@ -157,10 +290,17 @@ namespace Proto.Utilities.Benchmark
                     ? new ObjectDisposedException(nameof(AsyncBenchmarkThreadHelper))
                     : new InvalidOperationException("Cannot Add an action while the execution is still pending.");
             }
+            if (action == null)
+            {
+                throw new ArgumentNullException(nameof(action));
+            }
+        }
 
+        private void AddNode(Node node)
+        {
             // Separate reference to the barrier so that the ThreadRunner does not capture `this`.
             var localBarrier = barrier;
-            var node = new Node(this) { action = action, next = headSentinel };
+            node.next = headSentinel;
             tail.next = node;
             tail = node;
             if (initialCallerNode == null)
@@ -171,7 +311,7 @@ namespace Proto.Utilities.Benchmark
                 return;
             }
 
-            if (runningThreadCount < maxConcurrency - 1) // Subtract 1 because we already have the caller thread to work with.
+            if (runningThreadCount < maxThreads - 1) // Subtract 1 because we already have the caller thread to work with.
             {
                 var threadIndex = runningThreadCount;
                 ++runningThreadCount;
@@ -206,7 +346,7 @@ namespace Proto.Utilities.Benchmark
             {
                 return false;
             }
-            node.owner.InvokeThenNotifyComplete(node, node.action);
+            node.owner.RunThread(node);
             return true;
         }
 
@@ -215,37 +355,53 @@ namespace Proto.Utilities.Benchmark
         /// </summary>
         /// <returns>A <see cref="ValueTask"/> that will be completed when all actions have been completed.</returns>
         /// <remarks>
+        /// After running the first action, the calling thread spin-waits briefly, without yielding, for the other actions to complete.
+        /// If they complete in time, the returned <see cref="ValueTask"/> is already completed, so the awaiter continues synchronously
+        /// without a thread pool hop, and the next call finds the threads still spinning at the barrier instead of asleep.
+        /// Because of that spin, any work that completes the actions should be added as another action rather than done by the caller
+        /// after this returns.
         /// If any action throws an exception, or any <see cref="ValueTask"/> returned from an action is faulted or canceled,
         /// the returned <see cref="ValueTask"/> will be faulted with an <see cref="AggregateException"/> containing all exceptions.
         /// </remarks>
         public ValueTask ExecuteAndWaitAsync()
         {
-            // Not checking disposed or executing state here since this is performance critical.
+            // Not checking disposed or executing state separately here since this is performance critical.
             // If this has been disposed, or if Add was not called before this, or if this is already executing,
-            // callernode will be null, so this will throw automatically.
+            // callerNode will be null.
 
             // Caller thread always gets the first action. No need to synchronize access until the barrier is signaled.
-            var node = callerNode;
-            var action = callerNode.action;
+            var node = callerNode
+                ?? throw new InvalidOperationException("ExecuteAndWaitAsync cannot be called after Dispose, before Add, or while a previous execution is pending.");
             // We set the callerNode to null so if this is called again before the previous call is complete, this will throw.
             // It will be set back to the initialCallerNode when the execution is complete.
             callerNode = null;
             isExecuting = true;
-            pendingThreadCount = runningThreadCount + 1;
+            pendingCount = runningThreadCount + 1;
+            // Reserve one in-flight slot for each thread's own action, so queued actions only use the remaining slots.
+            inFlightCount = runningThreadCount + 1;
             current = next;
             oldSentinelNext = headSentinel.next;
             headSentinel.next = headSentinel;
 
+            var token = source.Version;
+
             barrier.SignalAndWait();
 
-            InvokeThenNotifyComplete(node, action);
+            RunThread(node);
 
-            return new ValueTask(this, source.Version);
+            // Spin until the next spin would yield the timeslice, so short runs return already completed.
+            var spinner = new SpinWait();
+            while (source.GetStatus(token) == ValueTaskSourceStatus.Pending && !spinner.NextSpinWillYield)
+            {
+                spinner.SpinOnce();
+            }
+
+            return new ValueTask(this, token);
         }
 
-        private void OnThreadComplete()
+        private void OnWorkerComplete()
         {
-            if (Interlocked.Decrement(ref pendingThreadCount) != 0)
+            if (Interlocked.Decrement(ref pendingCount) != 0)
             {
                 return;
             }
@@ -280,41 +436,82 @@ namespace Proto.Utilities.Benchmark
             return node;
         }
 
-        private void InvokeThenNotifyComplete(Node node, Func<ValueTask> action)
+        // Runs on each helper thread and on the caller: invoke the thread's own action, then start queued actions while allowed.
+        private void RunThread(Node node)
         {
-            do
-            {
-                try
-                {
-                    var awaiter = action().ConfigureAwait(false).GetAwaiter();
-                    if (!awaiter.IsCompleted)
-                    {
-                        node.AwaitCompletion(awaiter);
-                        return; // We break the loop and skip the thread complete notification, because the Node's continuation will handle it.
-                    }
-                    awaiter.GetResult();
-                }
-                catch (Exception e)
-                {
-                    RecordException(e);
-                }
-                node = TakeNext();
-                action = node.action;
-            } while (action != null); // headSentinel's action is null, that's the tail of the list.
-
-            OnThreadComplete();
+            // The thread's own action needs no reservation, because ExecuteAndWaitAsync reserves one slot per thread.
+            Invoke(node);
+            StartQueuedActions();
+            OnWorkerComplete();
         }
 
-        private void InvokeNextFromAwaiter()
+        private void StartQueuedActions()
         {
-            Node node = TakeNext();
-            var action = node.action;
-            if (action == null)
+            while (TryReserveSlot())
             {
-                OnThreadComplete();
-                return;
+                var node = TakeNext();
+                if (node == headSentinel) // That's the tail of the list.
+                {
+                    ReleaseSlot();
+                    return;
+                }
+                Invoke(node);
             }
-            InvokeThenNotifyComplete(node, action);
+        }
+
+        private void Invoke(Node node)
+        {
+            try
+            {
+                if (!node.Start())
+                {
+                    // The node's continuation finishes this action, which keeps the execution pending until it runs.
+                    return;
+                }
+            }
+            catch (Exception e)
+            {
+                RecordException(e);
+            }
+            ReleaseSlot();
+        }
+
+        private void OnAsyncActionComplete()
+        {
+            ReleaseSlot();
+            // With limited async concurrency, the threads stop taking queued actions when the limit is reached,
+            // so the thread that completes an action continues with the queue in their place.
+            if (isAsyncConcurrencyLimited)
+            {
+                StartQueuedActions();
+            }
+            OnWorkerComplete();
+        }
+
+        private bool TryReserveSlot()
+        {
+            if (!isAsyncConcurrencyLimited)
+            {
+                return true;
+            }
+            int count;
+            do
+            {
+                count = Volatile.Read(ref inFlightCount);
+                if (count >= maxAsyncConcurrency)
+                {
+                    return false;
+                }
+            } while (Interlocked.CompareExchange(ref inFlightCount, count + 1, count) != count);
+            return true;
+        }
+
+        private void ReleaseSlot()
+        {
+            if (isAsyncConcurrencyLimited)
+            {
+                Interlocked.Decrement(ref inFlightCount);
+            }
         }
 
         ValueTaskSourceStatus IValueTaskSource.GetStatus(short token)
